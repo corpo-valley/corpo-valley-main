@@ -215,13 +215,28 @@ func (b *PyPI) filterListing(resp *http.Response) error {
 // jsonBody as is for a JSON client, otherwise the same document as a PEP 503
 // HTML page.
 func (b *PyPI) render(resp *http.Response, doc simpleDoc, jsonBody []byte) error {
-	resp.Header.Add("Vary", "Accept")
+	if !varyHasAccept(resp.Header) {
+		resp.Header.Add("Vary", "Accept")
+	}
 	ct, _ := resp.Request.Context().Value(listingTypeKey{}).(string)
 	if ct == "" || ct == simpleJSON {
 		return restore(resp, jsonBody)
 	}
 	resp.Header.Set("Content-Type", ct)
 	return restore(resp, simpleHTMLPage(doc))
+}
+
+// varyHasAccept reports whether the response already varies on Accept
+// (pypi.org sends "Vary: Accept, Accept-Encoding").
+func varyHasAccept(h http.Header) bool {
+	for _, v := range h.Values("Vary") {
+		for _, f := range strings.Split(v, ",") {
+			if strings.EqualFold(strings.TrimSpace(f), "Accept") {
+				return true
+			}
+		}
+	}
+	return false
 }
 
 // simpleHTMLPage renders a PEP 691 JSON document as the equivalent PEP 503

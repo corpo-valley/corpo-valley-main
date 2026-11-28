@@ -23,6 +23,7 @@ func pypiUpstream(t *testing.T, gotAccept, gotPath *string) *httptest.Server {
 			w.Write([]byte("ROOT-INDEX"))
 			return
 		}
+		w.Header().Set("Vary", "Accept, Accept-Encoding") // as pypi.org does
 		w.Header().Set("Content-Type", simpleJSON)
 		json.NewEncoder(w).Encode(simpleDoc{
 			Meta: map[string]any{"api-version": "1.1"},
@@ -102,8 +103,8 @@ func TestPyPIServesHTMLToLegacyClients(t *testing.T) {
 		if ct := rec.Header().Get("Content-Type"); ct != want {
 			t.Fatalf("Accept %q: Content-Type = %q, want %q", accept, ct, want)
 		}
-		if rec.Header().Get("Vary") != "Accept" {
-			t.Fatalf("missing Vary: Accept, got %q", rec.Header().Get("Vary"))
+		if v := rec.Header().Values("Vary"); len(v) != 1 || v[0] != "Accept, Accept-Encoding" {
+			t.Fatalf("upstream Vary should be kept as is, got %q", v)
 		}
 		if rec.Header().Get(headerVerdict) != "filtered" {
 			t.Fatalf("listing should be marked filtered")
@@ -203,6 +204,9 @@ func TestPyPIEmptyListingIsNegotiated(t *testing.T) {
 	b.ServeHTTP(rec, req)
 	if ct := rec.Header().Get("Content-Type"); ct != "text/html" {
 		t.Fatalf("Content-Type = %q", ct)
+	}
+	if v := rec.Header().Values("Vary"); len(v) != 1 || v[0] != "Accept" {
+		t.Fatalf("Vary = %q, want Accept", v)
 	}
 	if !strings.Contains(rec.Body.String(), "<h1>Links for empty</h1>") {
 		t.Fatalf("unexpected body: %s", rec.Body.String())
