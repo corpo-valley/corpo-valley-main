@@ -1,5 +1,12 @@
 #!/bin/sh
-# Self-bootstrapping entrypoint for a single-node Garage (v1.0.1).
+# Self-bootstrapping entrypoint for a single-node Garage (v2.x).
+#
+# Written against the Garage v2 CLI (which talks to the daemon's admin API over
+# RPC) and exercised on v2.6.0. It also starts cleanly on a /data volume that
+# was created by the earlier v1.x image: Garage migrates the metadata in place
+# on first start, and every step below is a no-op on an initialized node.
+# That migration is ONE-WAY — a v1.x binary cannot open the volume afterwards,
+# so take a copy of /data before moving a project from a v1.x image to this one.
 #
 # Brings up the daemon, waits for it to be ready, then idempotently initializes
 # the cluster layout, the bucket, and the app access key (IMPORTED from the
@@ -71,8 +78,10 @@ echo "[entrypoint] garage is ready."
 # /data/meta, so on restart we skip this entirely. We detect "already laid out"
 # by checking whether layout show reports a non-zero current version.
 #
-# `garage layout show` prints "Current cluster layout version: N". If N >= 1 the
-# layout already exists. We also treat a node that already has a role as done.
+# `garage layout show` prints "Current cluster layout version: N" (v1 and v2).
+# If N >= 1 the layout already exists. Should that line ever change, this falls
+# through to `layout apply --version 1`, which Garage rejects on an initialized
+# node — the container then exits without touching the existing layout.
 layout_version="$(g layout show 2>/dev/null \
     | sed -n 's/.*[Cc]urrent cluster layout version:[[:space:]]*\([0-9][0-9]*\).*/\1/p' \
     | head -n1)"
@@ -109,8 +118,13 @@ while [ "$i" -le 30 ]; do
 done
 
 # ── (d) Ensure the bucket exists (tolerate "already exists") ──────────────────
+# Ask first (`bucket info` exits non-zero for an unknown bucket) so a restart
+# does not depend on the wording of the "already exists" error; the wording
+# check below stays as a second line of defence.
 echo "[entrypoint] ensuring bucket '$BUCKET' exists..."
-if g bucket create "$BUCKET" 2>/tmp/bucket_err; then
+if g bucket info "$BUCKET" >/dev/null 2>&1; then
+    echo "[entrypoint] bucket '$BUCKET' already exists; ok."
+elif g bucket create "$BUCKET" >/dev/null 2>/tmp/bucket_err; then
     echo "[entrypoint] bucket '$BUCKET' created."
 else
     if grep -qi 'already exists\|already a bucket\|alreadyexists' /tmp/bucket_err; then
@@ -124,12 +138,16 @@ fi
 rm -f /tmp/bucket_err
 
 # ── (e) Import the app key with the EXACT portal-provided credentials ─────────
-# `garage key import <ACCESS_KEY_ID> <SECRET_KEY> -n <name> --yes` (v1.0 syntax:
-# two positional args, -n for the display name, --yes to skip the confirmation
-# prompt). We do NOT use `key create` — the secret must match what the portal
-# generated and handed to the application.
+# `garage key import <ACCESS_KEY_ID> <SECRET_KEY> -n <name> --yes` (two
+# positional args, -n for the display name, --yes to skip the confirmation
+# prompt; same syntax in v1 and v2). We do NOT use `key create` — the secret
+# must match what the portal generated and handed to the application.
+# As with the bucket, ask first (`key info` exits non-zero for an unknown key).
+# Command output is discarded: v2 prints the key details on success.
 echo "[entrypoint] importing app access key '$S3_ACCESS_KEY_ID'..."
-if g key import --yes -n appkey "$S3_ACCESS_KEY_ID" "$S3_SECRET_ACCESS_KEY" 2>/tmp/key_err; then
+if g key info "$S3_ACCESS_KEY_ID" >/dev/null 2>&1; then
+    echo "[entrypoint] key '$S3_ACCESS_KEY_ID' already exists; ok."
+elif g key import --yes -n appkey "$S3_ACCESS_KEY_ID" "$S3_SECRET_ACCESS_KEY" >/dev/null 2>/tmp/key_err; then
     echo "[entrypoint] key imported."
 else
     if grep -qi 'already exists\|already a key\|duplicate\|alreadyexists' /tmp/key_err; then
@@ -147,7 +165,7 @@ rm -f /tmp/key_err
 # already-granted allow is a no-op in Garage, so we just tolerate any error that
 # is not fatal.
 echo "[entrypoint] granting read+write on '$BUCKET' to key '$S3_ACCESS_KEY_ID'..."
-if g bucket allow --read --write --key "$S3_ACCESS_KEY_ID" "$BUCKET" 2>/tmp/allow_err; then
+if g bucket allow --read --write --key "$S3_ACCESS_KEY_ID" "$BUCKET" >/dev/null 2>/tmp/allow_err; then
     echo "[entrypoint] permissions granted."
 else
     # An allow that is already in effect should not be fatal; surface other

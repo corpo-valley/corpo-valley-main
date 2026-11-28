@@ -13,8 +13,8 @@
 # poll readiness and run the admin CLI.
 
 # Pin the upstream tag (immutable). Bump intentionally; for extra hardening
-# append a digest (dxflrs/garage:v1.3.1@sha256:<digest>).
-FROM dxflrs/garage:v1.3.1 AS upstream
+# append a digest (dxflrs/garage:v2.6.0@sha256:<digest>).
+FROM dxflrs/garage:v2.6.0 AS upstream
 
 # ── Runtime: small Alpine base with a shell + wget for the entrypoint ──────────
 FROM alpine:3.24
