@@ -7,11 +7,11 @@
 # no shell, no package manager, and runs as a non-root user.
 
 # Pin the builder to an immutable patch tag. For supply-chain hardening, append
-# a digest at build time (`node:24.22.1-slim@sha256:<digest>`) and bump
+# a digest at build time (`node:24.22.3-slim@sha256:<digest>`) and bump
 # intentionally rather than tracking the floating `node:24-slim` tag.
 # 24.22.1 is the first Node 24 release with the Brotli decoder fix for
 # CVE-2026-111497 (Node2Shell); do not go below it.
-FROM node:24.22.1-slim AS builder
+FROM node:24.22.3-slim AS builder
 
 WORKDIR /app
 
@@ -35,7 +35,7 @@ RUN npm prune --omit=dev
 # /nodejs/bin/node reports v24.22.2 (>= 24.22.1, the fixed release). To bump:
 # resolve the tag's current index digest, extract /nodejs/bin/node from the
 # amd64 layer and run `node --version`, then replace the digest below.
-FROM gcr.io/distroless/nodejs24-debian13:nonroot@sha256:a6c34457f6da4295807e051411c7783739c65b997a324fed14e4fa292615ae91
+FROM gcr.io/distroless/nodejs24-debian13:nonroot@sha256:675c532423b908f9e56f9d60a4e62309b63cd2a3175acb90a46b96f7ee68e121
 
 WORKDIR /app
 ENV NODE_ENV=production
