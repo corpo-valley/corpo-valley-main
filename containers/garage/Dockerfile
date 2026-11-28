@@ -13,11 +13,11 @@
 # poll readiness and run the admin CLI.
 
 # Pin the upstream tag (immutable). Bump intentionally; for extra hardening
-# append a digest (dxflrs/garage:v1.0.1@sha256:<digest>).
-FROM dxflrs/garage:v1.0.1 AS upstream
+# append a digest (dxflrs/garage:v1.3.1@sha256:<digest>).
+FROM dxflrs/garage:v1.3.1 AS upstream
 
 # ── Runtime: small Alpine base with a shell + wget for the entrypoint ──────────
-FROM alpine:3.20
+FROM alpine:3.24
 
 # wget ships in alpine's busybox; ca-certificates for any TLS the admin CLI may
 # do. tini gives us a proper init for clean signal handling / reaping.
