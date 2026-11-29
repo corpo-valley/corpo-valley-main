@@ -35,6 +35,7 @@ import { buildSealedSecretYaml } from './seal';
 import { k8sDeleteNamespaced, k8sEnabled } from './k8s';
 import { GARAGE_IMAGE, GARAGE_STORAGE_CLASS } from './platform-config';
 import { tenantDefaults } from './tenant-defaults';
+import { POD_SPEC_NO_SA_TOKEN_LINE } from './pod-sa-token';
 
 const GARAGE_MANIFEST_PATH = 'k8s/garage.yaml';
 const GARAGE_SEALED_PATH = 'k8s/secrets/garage.sealed.yaml';
@@ -132,6 +133,7 @@ spec:
         app: garage
         corpo-valley.com/managed: garage
     spec:
+${POD_SPEC_NO_SA_TOKEN_LINE}
       securityContext:
         runAsNonRoot: true
         runAsUser: 1000

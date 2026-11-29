@@ -957,7 +957,7 @@ export async function reconcileTenantStorage(
 // The PSA + tenant labels every project namespace must carry. Kept here so the
 // seal can PATCH them onto a namespace that already exists (createOrIgnore
 // would 409-skip and leave a pre-existing namespace unlabeled).
-const TENANT_NS_LABELS: Record<string, string> = {
+export const TENANT_NS_LABELS: Record<string, string> = {
   'corpo-valley.com/tenant': 'true',
   'pod-security.kubernetes.io/enforce': 'baseline',
   'pod-security.kubernetes.io/warn': 'restricted',
@@ -1095,6 +1095,69 @@ export async function applyNamespaceBaseline(slug: string): Promise<void> {
   await createOrIgnore(`/apis/networking.k8s.io/v1/namespaces/${encodeURIComponent(slug)}/networkpolicies`, tenantIngressPolicyObject(slug));
   await createOrIgnore(`/api/v1/namespaces/${encodeURIComponent(slug)}/resourcequotas`, tenantResourceQuotaObject(slug, effective));
   await createOrIgnore(`/api/v1/namespaces/${encodeURIComponent(slug)}/limitranges`, tenantLimitRangeObject(slug, effective));
+}
+
+// ── Primitives for the baseline reconcile (services/baseline-reconcile.ts) ──
+//
+// applyNamespaceBaseline above is create-or-ignore and only runs when a project
+// is provisioned, so a namespace sealed before a baseline object was introduced
+// never receives it. The reconcile closes that gap for existing namespaces; it
+// lives in its own module (testable without a cluster) and reaches the API
+// through these three calls plus the object builders.
+
+// The baseline objects a project namespace must hold right now: the same
+// builders applyNamespaceBaseline uses, resolved with the project's stored
+// resource overrides. `collection` is the API path a missing object is POSTed
+// to.
+export interface TenantBaselineObject {
+  kind: 'NetworkPolicy' | 'ResourceQuota' | 'LimitRange';
+  name: string;
+  collection: string;
+  body: { metadata: { name: string }; spec: unknown };
+}
+
+export async function tenantBaselineObjects(slug: string): Promise<TenantBaselineObject[]> {
+  warnClusterNetpolConfigOnce();
+  const overrides = await getResourceOverridesBySlug(slug).catch(() => null);
+  const effective = effectiveForProject(overrides);
+  const ns = encodeURIComponent(slug);
+  const netpols = `/apis/networking.k8s.io/v1/namespaces/${ns}/networkpolicies`;
+  const objects: Array<Omit<TenantBaselineObject, 'name'>> = [
+    { kind: 'NetworkPolicy', collection: netpols, body: tenantEgressPolicyObject(slug) },
+    { kind: 'NetworkPolicy', collection: netpols, body: tenantIngressPolicyObject(slug) },
+    { kind: 'ResourceQuota', collection: `/api/v1/namespaces/${ns}/resourcequotas`, body: tenantResourceQuotaObject(slug, effective) },
+    { kind: 'LimitRange', collection: `/api/v1/namespaces/${ns}/limitranges`, body: tenantLimitRangeObject(slug, effective) },
+  ];
+  return objects.map((o) => ({ ...o, name: o.body.metadata.name }));
+}
+
+// GET an API path; null on 404. Throws when the client is disabled.
+export async function k8sGetOrNull<T = any>(path: string): Promise<T | null> {
+  if (!k8sEnabled()) throw new K8sApiError(0, { message: 'k8s integration disabled' });
+  return getNamespacedOrNull(path);
+}
+
+// POST an object to its collection; 409 (already there) is reported, not thrown.
+export async function k8sCreateIfAbsent(collection: string, body: unknown): Promise<'created' | 'exists'> {
+  if (!k8sEnabled()) throw new K8sApiError(0, { message: 'k8s integration disabled' });
+  try {
+    await call({ method: 'POST', path: collection, body });
+    return 'created';
+  } catch (err) {
+    if (err instanceof K8sApiError && err.status === 409) return 'exists';
+    throw err;
+  }
+}
+
+// Merge-patch labels onto a namespace (only the keys given).
+export async function k8sPatchNamespaceLabels(name: string, labels: Record<string, string>): Promise<void> {
+  if (!k8sEnabled()) throw new K8sApiError(0, { message: 'k8s integration disabled' });
+  await call({
+    method: 'PATCH',
+    path: `/api/v1/namespaces/${encodeURIComponent(name)}`,
+    body: { metadata: { labels } },
+    contentType: 'application/merge-patch+json',
+  });
 }
 
 export interface ArgoApplicationSpec {

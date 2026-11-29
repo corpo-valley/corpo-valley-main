@@ -470,12 +470,13 @@ export async function getTreeFiles(opts: {
 // Fetch the head commit of a branch. Returns null if the branch doesn't
 // exist (404). Used as the lookup step for `getCommitStatus(branch)`.
 export async function getBranchHead(opts: {
-  owner: string; repo: string; branch: string;
+  owner: string; repo: string; branch: string; signal?: AbortSignal;
 }): Promise<{ sha: string; message: string; author?: string; date?: string } | null> {
   if (!giteaEnabled()) return null;
   try {
     const r = await call<{ commit: { id: string; message: string; author?: { name?: string }; timestamp?: string } }>(
-      `/repos/${encodeURIComponent(opts.owner)}/${encodeURIComponent(opts.repo)}/branches/${encodeURIComponent(opts.branch)}`
+      `/repos/${encodeURIComponent(opts.owner)}/${encodeURIComponent(opts.repo)}/branches/${encodeURIComponent(opts.branch)}`,
+      { signal: opts.signal }
     );
     return {
       sha: r.commit?.id,
@@ -507,7 +508,7 @@ export interface RefStatus {
 }
 
 export async function getCommitStatus(opts: {
-  owner: string; repo: string; sha: string;
+  owner: string; repo: string; sha: string; signal?: AbortSignal;
 }): Promise<RefStatus | null> {
   if (!giteaEnabled()) return null;
   try {
@@ -523,7 +524,8 @@ export async function getCommitStatus(opts: {
         updated_at?: string;
       }>;
     }>(
-      `/repos/${encodeURIComponent(opts.owner)}/${encodeURIComponent(opts.repo)}/commits/${encodeURIComponent(opts.sha)}/status`
+      `/repos/${encodeURIComponent(opts.owner)}/${encodeURIComponent(opts.repo)}/commits/${encodeURIComponent(opts.sha)}/status`,
+      { signal: opts.signal }
     );
     return {
       sha: r.sha,
@@ -1001,6 +1003,90 @@ export async function upsertRepoFile(opts: {
         message: opts.message,
         content: Buffer.from(opts.content, 'utf8').toString('base64'),
         ...(opts.sha ? { sha: opts.sha } : {}),
+        author: { name: 'cvportal', email: 'cvportal@corpo-valley.com' },
+        committer: { name: 'cvportal', email: 'cvportal@corpo-valley.com' },
+      }),
+    }
+  );
+}
+
+// Read a path on `main` for a caller that will write the file back and must
+// not damage it. Unlike getFile this never hands out lossily decoded text:
+//   - `absent`: nothing at the path (404).
+//   - `unusable`: something is there that is not an editable text file — a
+//     directory, symlink or submodule, a blob Gitea did not inline, one above
+//     `maxBytes`, or bytes that are not valid UTF-8 (decoding those and writing
+//     them back would replace the invalid sequences with U+FFFD).
+//   - `file`: UTF-8 text that re-encodes to exactly the bytes Gitea returned.
+// Other errors (network, 5xx, abort) throw.
+export type RepoTextFile =
+  | { kind: 'absent' }
+  | { kind: 'unusable'; reason: string }
+  | { kind: 'file'; content: string; sha: string };
+
+export async function getRepoTextFile(opts: {
+  owner: string; repo: string; path: string; maxBytes: number; signal?: AbortSignal;
+}): Promise<RepoTextFile> {
+  let res: any;
+  try {
+    res = await call<any>(
+      `/repos/${encodeURIComponent(opts.owner)}/${encodeURIComponent(opts.repo)}/contents/${encodeRepoPath(opts.path)}?ref=main`,
+      { signal: opts.signal }
+    );
+  } catch (err) {
+    if (err instanceof GiteaApiError && err.status === 404) return { kind: 'absent' };
+    throw err;
+  }
+  if (Array.isArray(res)) return { kind: 'unusable', reason: 'path is a directory' };
+  if (!res || typeof res !== 'object') return { kind: 'unusable', reason: 'unexpected response' };
+  if (res.type !== 'file') return { kind: 'unusable', reason: `path is a ${String(res.type).slice(0, 20)}, not a file` };
+  if (typeof res.size === 'number' && res.size > opts.maxBytes) {
+    return { kind: 'unusable', reason: `file is larger than ${opts.maxBytes} bytes` };
+  }
+  if (typeof res.content !== 'string' || res.encoding !== 'base64' || typeof res.sha !== 'string') {
+    return { kind: 'unusable', reason: 'no inline content' };
+  }
+  // Base64 is 4 characters per 3 bytes; refuse before decoding if the size
+  // field was absent or wrong.
+  if (res.content.length > Math.ceil(opts.maxBytes / 3) * 4 + 1024) {
+    return { kind: 'unusable', reason: `file is larger than ${opts.maxBytes} bytes` };
+  }
+  const bytes = Buffer.from(res.content, 'base64');
+  if (bytes.length > opts.maxBytes) return { kind: 'unusable', reason: `file is larger than ${opts.maxBytes} bytes` };
+  const content = bytes.toString('utf8');
+  if (!Buffer.from(content, 'utf8').equals(bytes)) {
+    return { kind: 'unusable', reason: 'content is not valid UTF-8' };
+  }
+  return { kind: 'file', content, sha: res.sha };
+}
+
+// Update several EXISTING files in one commit on `main` (Gitea's "change
+// files" endpoint, 1.20+). Each entry carries the blob sha it was read at, so
+// the commit is refused if any of the files moved underneath the caller. Used
+// by platform backfills that touch more than one generated manifest per
+// project: one commit means one ArgoCD sync, and no window where only some of
+// the files have been migrated.
+export async function updateRepoFiles(opts: {
+  owner: string; repo: string; message: string; branch?: string;
+  files: Array<{ path: string; content: string; sha: string }>;
+  signal?: AbortSignal;
+}): Promise<void> {
+  if (!giteaEnabled()) return;
+  if (opts.files.length === 0) return;
+  await call(
+    `/repos/${encodeURIComponent(opts.owner)}/${encodeURIComponent(opts.repo)}/contents`,
+    {
+      method: 'POST',
+      signal: opts.signal,
+      body: JSON.stringify({
+        branch: opts.branch || 'main',
+        message: opts.message,
+        files: opts.files.map((f) => ({
+          operation: 'update',
+          path: f.path,
+          content: Buffer.from(f.content, 'utf8').toString('base64'),
+          sha: f.sha,
+        })),
         author: { name: 'cvportal', email: 'cvportal@corpo-valley.com' },
         committer: { name: 'cvportal', email: 'cvportal@corpo-valley.com' },
       }),

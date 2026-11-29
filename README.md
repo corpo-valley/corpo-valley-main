@@ -128,8 +128,14 @@ degrades to "n/a" rather than failing the page.
 ### Secure by default
 
 Each project lands in a **sealed namespace** (Pod Security Admission, a
-default-deny egress NetworkPolicy, resource quotas) before any tenant workload
-exists. Project secrets are sealed at rest, the projects ArgoCD is fenced by
+default-deny egress NetworkPolicy, an ingress NetworkPolicy, resource quotas)
+before any tenant workload exists. The seal is reconciled, not only created: at
+startup and every `CV_BASELINE_RECONCILE_INTERVAL_MS` (default 30 minutes) the
+portal gives every existing project namespace whatever part of the current
+baseline it lacks. The manifests the portal generates set
+`automountServiceAccountToken: false`, so a project's pods mount no
+ServiceAccount token by default; nothing enforces that yet, and an owner who
+edits the manifest can set it back. Project secrets are sealed at rest, the projects ArgoCD is fenced by
 admission policies (it can only deploy into a project's own namespace, never a
 platform one), and per-project egress is locked down. See the chart for the full
 posture.
@@ -183,6 +189,12 @@ and `values.schema.json` for the full, validated surface. The headline knobs:
 New-project defaults (private site + private repo) and per-project access are
 set by members in the portal, not by the operator. A handful of image-level env
 vars (e.g. `REPO_RECONCILE_INTERVAL_MS`) are documented inline in the source.
+Two of them govern tenant containment:
+
+| Env var | Default | Controls |
+|---|---|---|
+| `CV_BASELINE_RECONCILE_INTERVAL_MS` | `1800000` | How often the portal re-checks every project namespace for missing baseline objects. Minimum 30000; `0` leaves only the run at startup. |
+| `CV_SA_TOKEN_BACKFILL_SPACING_MS` | `5000` | Pause between projects while the one-time `automountServiceAccountToken: false` backfill commits to existing project repos (each commit restarts that project's pods). |
 
 ## Repo split
 

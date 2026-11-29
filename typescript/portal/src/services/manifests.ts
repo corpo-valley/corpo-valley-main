@@ -18,6 +18,7 @@ import {
   INGRESS_REJECT_BROTLI_BODIES, isQuantity,
 } from './platform-config';
 import { tenantDefaults } from './tenant-defaults';
+import { POD_SPEC_NO_SA_TOKEN_LINE } from './pod-sa-token';
 
 const REGISTRY = CV_REGISTRY;
 // Placeholder tag before the first Build runs; the pin endpoint rewrites it.
@@ -338,6 +339,7 @@ spec:
       labels:
         app: ${opts.slug}
     spec:
+${POD_SPEC_NO_SA_TOKEN_LINE}
       securityContext:
         runAsNonRoot: true
         runAsUser: 1000

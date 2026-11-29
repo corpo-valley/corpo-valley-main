@@ -17,6 +17,8 @@ import { migrate } from './services/projects';
 import { loadTenantDefaults } from './services/tenant-defaults';
 import { reconcileAllProjects } from './services/repo-access';
 import { backfillPinTokens } from './services/pin-token-backfill';
+import { backfillNoSaToken, saTokenBackfillIncomplete } from './services/sa-token-backfill';
+import { reconcileNamespaceBaselines } from './services/baseline-reconcile';
 import { seedCommunityCenterTemplate } from './services/template-seed';
 import {
   ensureCommunityCenterBranchProtection, syncCommunityCenterAdmins,
@@ -254,6 +256,83 @@ async function start() {
     timer.unref();
     console.log(`Repo-access reconcile sweep every ${Math.round(reconcileMs / 1000)}s`);
   }
+
+  // Tenant containment, at startup and then periodically. Two independent,
+  // idempotent, best-effort jobs, each with its own overlap guard so that one
+  // being slow (the backfill talks to Gitea and paces its commits) can never
+  // hold up the other. Neither is awaited: the portal does not need them to
+  // serve, and both survive an unreachable Kubernetes API or Gitea.
+  //
+  // 1. reconcileNamespaceBaselines: every existing project namespace gets
+  //    whatever part of the current baseline it lacks (labels, the two
+  //    NetworkPolicies, quota, limit range). Provisioning seals a namespace
+  //    only once, so this is what delivers a baseline object introduced after a
+  //    project was created and what restores one that was deleted. Runs at
+  //    startup and every CV_BASELINE_RECONCILE_INTERVAL_MS (default 30m,
+  //    minimum 30s; 0 turns the timer off and leaves only the startup run; a
+  //    value that is not a number falls back to the default).
+  // 2. backfillNoSaToken: existing projects' generated manifests gain
+  //    `automountServiceAccountToken: false`. One-shot in effect: it runs at
+  //    startup and re-runs on its own timer only while some project could not
+  //    be finished (Gitea error, or a build was in flight). That retry does
+  //    not depend on the reconcile timer being on.
+  const DEFAULT_BASELINE_MS = 1_800_000;
+  const MIN_BASELINE_MS = 30_000;
+  const baselineMs = (() => {
+    const raw = (process.env.CV_BASELINE_RECONCILE_INTERVAL_MS ?? '').trim();
+    if (raw === '') return DEFAULT_BASELINE_MS;
+    if (!/^\d{1,12}$/.test(raw)) {
+      console.warn(`CV_BASELINE_RECONCILE_INTERVAL_MS=${JSON.stringify(raw.slice(0, 40))} is not a number of milliseconds; using the default`);
+      return DEFAULT_BASELINE_MS;
+    }
+    const n = parseInt(raw, 10);
+    if (n === 0) return 0;
+    if (n < MIN_BASELINE_MS) {
+      console.warn(`CV_BASELINE_RECONCILE_INTERVAL_MS=${n} is below the ${MIN_BASELINE_MS} ms minimum; using ${MIN_BASELINE_MS}`);
+      return MIN_BASELINE_MS;
+    }
+    return Math.min(n, 2_147_483_647); // setInterval's ceiling
+  })();
+
+  let baselineRunning = false;
+  const baselineSweep = async () => {
+    if (baselineRunning) return; // a slow sweep must not overlap itself
+    baselineRunning = true;
+    try {
+      const r = await reconcileNamespaceBaselines();
+      // Only when something happened: a standing difference is not news.
+      if (r.created.length || r.labelled.length || r.newlyDrifted || r.errors || r.aborted) {
+        console.log(`[baseline-reconcile] ${r.namespaces} namespace(s): ${r.created.length} object(s) created, ` +
+          `${r.labelled.length} label(s) set, ${r.drifted.length} NetworkPolicy difference(s) left as is, ` +
+          `${r.errors} error(s)${r.aborted ? ', stopped early (API unavailable)' : ''}`);
+      }
+    } catch (err: any) {
+      console.error('[baseline-reconcile] sweep failed:', err?.message);
+    } finally {
+      baselineRunning = false;
+    }
+  };
+  void baselineSweep();
+  if (baselineMs > 0) {
+    setInterval(() => { void baselineSweep(); }, baselineMs).unref();
+    console.log(`Tenant baseline reconcile sweep every ${Math.round(baselineMs / 1000)}s`);
+  } else {
+    console.log('Tenant baseline reconcile timer is off (CV_BASELINE_RECONCILE_INTERVAL_MS=0); it ran once at startup only');
+  }
+
+  const backfillRetryMs = baselineMs > 0 ? baselineMs : DEFAULT_BASELINE_MS;
+  const saTokenBackfill = async () => {
+    let incomplete = true;
+    try {
+      incomplete = saTokenBackfillIncomplete(await backfillNoSaToken());
+    } catch (err: any) {
+      console.error('[sa-token-backfill] failed:', err?.message);
+    }
+    // Chained (not setInterval), so runs cannot overlap and the timer goes
+    // away for good once every project is done.
+    if (incomplete) setTimeout(() => { void saTokenBackfill(); }, backfillRetryMs).unref();
+  };
+  void saTokenBackfill();
 
   // Periodic retention prune for the site-view tracking ledger (privacy + table
   // growth): drops project_view rows older than CV_VIEW_RETENTION_DAYS. Runs a

@@ -26,6 +26,7 @@ import { buildSealedSecretYaml } from './seal';
 import { k8sDeleteNamespaced, k8sEnabled } from './k8s';
 import { POSTGRES_STORAGE_CLASS, POSTGRES_IMAGE } from './platform-config';
 import { tenantDefaults } from './tenant-defaults';
+import { POD_SPEC_NO_SA_TOKEN_LINE } from './pod-sa-token';
 
 // Workflow file path inside a project repo. Used both by the postgres
 // flow (no direct touch) and by the pin-token backfill which refreshes
@@ -108,6 +109,7 @@ spec:
         app: postgres
         corpo-valley.com/managed: postgres
     spec:
+${POD_SPEC_NO_SA_TOKEN_LINE}
       securityContext:
         runAsNonRoot: true
         runAsUser: 70
