@@ -132,7 +132,11 @@ Now point clients at `http://<this-host>:8080` using **use case 1** above.
   streamed and cached (immutable, LRU-capped).
 - **PyPI** — the Simple listing (PEP 691 JSON) is **filtered**: files for
   blocked versions are removed before pip's resolver sees them, so it naturally
-  selects an allowed version or fails cleanly. Downloads pass through.
+  selects an allowed version or fails cleanly. Downloads pass through. The
+  filtered listing is returned in the type the client's `Accept` header asks
+  for: JSON for pip 22.2+ and uv, PEP 503 HTML for older installers (for
+  example the pip 22.0 that Ubuntu 22.04 ships). `/pypi/simple/<name>` without
+  the trailing slash is served directly, not redirected.
 - **Go** — the GOPROXY resolution traffic (`/@v/list`, `.info`, `.mod`,
   `/@latest`, `/sumdb/…`) passes through, but the module **`.zip`** (the install
   artifact) is gated: blocked → 403 with a readable reason, allowed → streamed
@@ -268,5 +272,6 @@ sprawling, vulnerable tree of its own. So:
   parens), not a full parser.
 - **CVSS** scoring covers v3.0/3.1 base vectors; v2-only advisories fall back to
   the textual GHSA band, or Unknown (which fails safe to block).
-- **PyPI** filtering requires the JSON Simple API (modern pip); an HTML-only
-  response is passed through unfiltered with a logged warning.
+- **PyPI** filtering requires an upstream that serves the JSON Simple API
+  (pypi.org does); an HTML-only upstream response is passed through unfiltered
+  with a logged warning. Clients can use either JSON or HTML.

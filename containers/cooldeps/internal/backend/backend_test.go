@@ -243,7 +243,12 @@ func TestPyPIFiltersBlockedVersions(t *testing.T) {
 		t.Fatal(err)
 	}
 	rec := httptest.NewRecorder()
-	b.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "/simple/requests/", nil))
+	req := httptest.NewRequest(http.MethodGet, "/simple/requests/", nil)
+	req.Header.Set("Accept", "application/vnd.pypi.simple.v1+json, application/vnd.pypi.simple.v1+html; q=0.1, text/html; q=0.01")
+	b.ServeHTTP(rec, req)
+	if ct := rec.Header().Get("Content-Type"); ct != simpleJSON {
+		t.Fatalf("JSON client got Content-Type %q", ct)
+	}
 
 	var doc simpleDoc
 	if err := json.Unmarshal(rec.Body.Bytes(), &doc); err != nil {
