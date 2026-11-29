@@ -116,15 +116,19 @@ unrelated one with that name, which the sweep would then label as a tenant and
 lock down. A project is reconciled only when
 
 1. its row is `ready`, and
-2. the live namespace is recognisably that project's: it carries
-   `corpo-valley.com/tenant: "true"` (stamped at provisioning), **or** the
-   projects ArgoCD has an Application named after the slug, in the projects
-   AppProject, whose destination is that namespace.
+2. the live namespace carries `corpo-valley.com/tenant: "true"`, the label
+   provisioning stamps.
 
-The second branch exists for namespaces that predate the label; an adopted
-namespace gains the label, so the lookup happens once. All four production
-project namespaces already carried the label when this was written, so in
-practice the label decides. Anything else is logged once and left alone.
+The label is already the platform's definition of a project namespace: the
+chart's `cv-platform-portal-write-bounds` admission policy refuses every write
+the portal ServiceAccount makes in a namespace without it, including the write
+that would add the label. A fallback for namespaces that predate the label
+(adopt when a projects ArgoCD Application deploys into the namespace) was
+built and tested against a real cluster, where that policy denied all of it,
+so it was removed. An unlabelled namespace is logged once, with the
+`kubectl label` command an operator can run after checking it is the
+project's, and left alone. All four production project namespaces carried the
+label when this was written, so nothing needs adopting there.
 
 ### This release turns on default-deny ingress where it was missing
 
@@ -166,11 +170,9 @@ spec still matches that hash (untouched by hand, but out of date).
 ## Consequences
 
 - **RBAC.** The reconcile uses `get` and `patch` on namespaces, `get` and
-  `create` on networkpolicies, `create` on resourcequotas and limitranges, and
-  `get` on Applications in the projects ArgoCD namespace. The chart already
-  grants all of these to the portal ServiceAccount
-  (`cv-projects-namespace-provisioner`, `cv-projects-reader`,
-  `portal-projects-app-manager`). The quota and limit range are created blind
+  `create` on networkpolicies, and `create` on resourcequotas and limitranges.
+  The chart already grants all of these to the portal ServiceAccount
+  (`cv-projects-namespace-provisioner`, `cv-projects-reader`). The quota and limit range are created blind
   (a 409 means "present") because the chart grants no `get` on them. Not correcting
   drift is what keeps `update` / `patch` / `delete` on NetworkPolicies out of
   the portal's role.

@@ -31,17 +31,19 @@
 // operator could later create an unrelated namespace with that name, which this
 // sweep would then lock down. So a project is reconciled only when
 //   1. its row is `ready`, and
-//   2. the live namespace is recognisably that project's: it carries the tenant
-//      label provisioning stamps (`corpo-valley.com/tenant: "true"`), OR — for a
-//      namespace that predates the label — the projects ArgoCD has an
-//      Application named after the slug, in the projects AppProject, deploying
-//      into that namespace.
-// Anything else is reported once and left alone.
+//   2. the live namespace carries the tenant label provisioning stamps
+//      (`corpo-valley.com/tenant: "true"`).
+// The label is the platform's own definition of a project namespace: the
+// chart's cv-platform-portal-write-bounds admission policy refuses every write
+// by the portal ServiceAccount in a namespace without it, including the write
+// that would add the label. So there is no second way to recognise a namespace
+// (an ArgoCD Application pointing at it was tried and could never act): an
+// unlabelled one is reported once, with the command an operator can run after
+// checking it really is the project's, and otherwise left alone.
 //
 // RBAC it needs (all already granted to the portal ServiceAccount by the chart):
 // namespaces get+patch; networkpolicies get+create; resourcequotas create;
-// limitranges create; applications.argoproj.io get in the projects ArgoCD
-// namespace. No update/patch/delete on the baseline objects. The quota and the
+// limitranges create. No update/patch/delete on the baseline objects. The quota and the
 // limit range are POSTed blind (409 = present) rather than read first, because
 // the chart does not grant `get` on them.
 //
@@ -63,9 +65,6 @@ export interface BaselineReconcileDeps {
   k8sEnabled(): boolean;
   listProjects(): Promise<Array<Pick<Project, 'slug' | 'status'>>>;
   desiredLabels(): Record<string, string>;
-  // Where the projects ArgoCD keeps its Applications, and their AppProject.
-  argoNamespace(): string;
-  argoProject(): string;
   desiredObjects(slug: string): Promise<TenantBaselineObject[]>;
   // GET an API path; null on 404.
   get(path: string): Promise<any | null>;
@@ -81,8 +80,6 @@ export const defaultBaselineReconcileDeps: BaselineReconcileDeps = {
   k8sEnabled,
   listProjects: listAllProjects,
   desiredLabels: () => TENANT_NS_LABELS,
-  argoNamespace: () => process.env.CV_PROJECTS_ARGOCD_NAMESPACE || 'cv-projects-argocd',
-  argoProject: () => process.env.CV_PROJECTS_APPPROJECT || 'projects',
   desiredObjects: tenantBaselineObjects,
   get: k8sGetOrNull,
   create: k8sCreateIfAbsent,
@@ -222,24 +219,14 @@ export async function reconcileNamespaceBaselines(
 
     // Is this namespace the project's? (See the header.)
     if (ns.metadata?.labels?.[TENANT_LABEL] !== 'true') {
-      let app: any;
-      try {
-        app = await deps.get(`/apis/argoproj.io/v1alpha1/namespaces/${encodeURIComponent(deps.argoNamespace())}/applications/${encodeURIComponent(slug)}`);
-      } catch (err) {
-        if (!failed(`${slug}: get ArgoCD Application`, err)) return result;
-        continue;
+      result.unrecognised.push(slug);
+      if (!reportedUnrecognised.has(slug)) {
+        reportedUnrecognised.add(slug);
+        deps.warn(`${slug}: a namespace with this project's name exists but does not carry ${TENANT_LABEL}=true, so it is ` +
+          `not treated as the project's namespace and nothing in it was changed. If it is the project's, run: ` +
+          `kubectl label namespace ${slug} ${TENANT_LABEL}=true`);
       }
-      const adopted = !!app && app.spec?.destination?.namespace === slug && app.spec?.project === deps.argoProject();
-      if (!adopted) {
-        result.unrecognised.push(slug);
-        if (!reportedUnrecognised.has(slug)) {
-          reportedUnrecognised.add(slug);
-          deps.warn(`${slug}: a namespace with this project's name exists but has no ${TENANT_LABEL}=true label and no ` +
-            `projects ArgoCD Application deploys into it; not treating it as the project's namespace`);
-        }
-        continue;
-      }
-      deps.log(`${slug}: namespace predates the ${TENANT_LABEL} label; adopting it (its ArgoCD Application deploys into it)`);
+      continue;
     }
     reportedUnrecognised.delete(slug);
     result.namespaces++;
