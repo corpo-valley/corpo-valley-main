@@ -30,6 +30,9 @@ spec:
       labels:
         app: {{SLUG}}
     spec:
+      # Project code has no Kubernetes API access, so the pod mounts no
+      # ServiceAccount token.
+      automountServiceAccountToken: false
       securityContext:
         runAsNonRoot: true
         runAsUser: 1000

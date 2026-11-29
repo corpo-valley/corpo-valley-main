@@ -1008,6 +1008,38 @@ export async function upsertRepoFile(opts: {
   );
 }
 
+// Update several EXISTING files in one commit on `main` (Gitea's "change
+// files" endpoint, 1.20+). Each entry carries the blob sha it was read at, so
+// the commit is refused if any of the files moved underneath the caller. Used
+// by platform backfills that touch more than one generated manifest per
+// project: one commit means one ArgoCD sync, and no window where only some of
+// the files have been migrated.
+export async function updateRepoFiles(opts: {
+  owner: string; repo: string; message: string; branch?: string;
+  files: Array<{ path: string; content: string; sha: string }>;
+}): Promise<void> {
+  if (!giteaEnabled()) return;
+  if (opts.files.length === 0) return;
+  await call(
+    `/repos/${encodeURIComponent(opts.owner)}/${encodeURIComponent(opts.repo)}/contents`,
+    {
+      method: 'POST',
+      body: JSON.stringify({
+        branch: opts.branch || 'main',
+        message: opts.message,
+        files: opts.files.map((f) => ({
+          operation: 'update',
+          path: f.path,
+          content: Buffer.from(f.content, 'utf8').toString('base64'),
+          sha: f.sha,
+        })),
+        author: { name: 'cvportal', email: 'cvportal@corpo-valley.com' },
+        committer: { name: 'cvportal', email: 'cvportal@corpo-valley.com' },
+      }),
+    }
+  );
+}
+
 // Delete a file from a repo on `main`. `sha` (previous blob sha) is required.
 export async function deleteRepoFile(opts: {
   owner: string; repo: string; path: string;

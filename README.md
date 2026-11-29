@@ -128,8 +128,12 @@ degrades to "n/a" rather than failing the page.
 ### Secure by default
 
 Each project lands in a **sealed namespace** (Pod Security Admission, a
-default-deny egress NetworkPolicy, resource quotas) before any tenant workload
-exists. Project secrets are sealed at rest, the projects ArgoCD is fenced by
+default-deny egress NetworkPolicy, an ingress NetworkPolicy, resource quotas)
+before any tenant workload exists. The seal is reconciled, not only created: at
+startup and every `CV_BASELINE_RECONCILE_INTERVAL_MS` (default 30 minutes) the
+portal gives every existing project namespace whatever part of the current
+baseline it lacks. Project pods mount no ServiceAccount token, so project code
+has no Kubernetes API credentials. Project secrets are sealed at rest, the projects ArgoCD is fenced by
 admission policies (it can only deploy into a project's own namespace, never a
 platform one), and per-project egress is locked down. See the chart for the full
 posture.

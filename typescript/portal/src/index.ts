@@ -17,6 +17,8 @@ import { migrate } from './services/projects';
 import { loadTenantDefaults } from './services/tenant-defaults';
 import { reconcileAllProjects } from './services/repo-access';
 import { backfillPinTokens } from './services/pin-token-backfill';
+import { backfillNoSaToken, saTokenBackfillIncomplete } from './services/sa-token-backfill';
+import { reconcileNamespaceBaselines } from './services/baseline-reconcile';
 import { seedCommunityCenterTemplate } from './services/template-seed';
 import {
   ensureCommunityCenterBranchProtection, syncCommunityCenterAdmins,
@@ -253,6 +255,55 @@ async function start() {
     }, reconcileMs);
     timer.unref();
     console.log(`Repo-access reconcile sweep every ${Math.round(reconcileMs / 1000)}s`);
+  }
+
+  // Tenant containment sweep, at startup and then every
+  // CV_BASELINE_RECONCILE_INTERVAL_MS (default 30m; 0 disables the timer, the
+  // startup run still happens). Two idempotent steps:
+  //   1. reconcileNamespaceBaselines: every existing project namespace gets
+  //      whatever part of the current baseline it lacks (labels, the two
+  //      NetworkPolicies, quota, limit range). Provisioning only seals a
+  //      namespace once, so this is what delivers a baseline object introduced
+  //      after a project was created, and what restores one that was deleted.
+  //   2. backfillNoSaToken: existing projects' generated manifests gain
+  //      `automountServiceAccountToken: false`. One-shot in effect: it runs at
+  //      startup and is repeated on the timer only while a project could not be
+  //      finished (Gitea error, or a build was in flight).
+  // NOT awaited: the backfill spaces its commits out, and neither step is
+  // needed before the portal can serve. Both are best-effort and survive an
+  // unreachable Kubernetes API or Gitea (logged; retried on the next sweep).
+  let saTokenBackfillPending = true;
+  let containmentSweepRunning = false;
+  const containmentSweep = async () => {
+    if (containmentSweepRunning) return; // a slow sweep must not overlap itself
+    containmentSweepRunning = true;
+    try {
+      try {
+        const r = await reconcileNamespaceBaselines();
+        if (r.created.length || r.labelled.length || r.drifted.length || r.errors || r.aborted) {
+          console.log(`[baseline-reconcile] ${r.namespaces} namespace(s): ${r.created.length} object(s) created, ` +
+            `${r.labelled.length} label(s) set, ${r.drifted.length} NetworkPolicy difference(s) left as is, ` +
+            `${r.errors} error(s)${r.aborted ? ', stopped early (API unavailable)' : ''}`);
+        }
+      } catch (err: any) {
+        console.error('[baseline-reconcile] sweep failed:', err?.message);
+      }
+      if (saTokenBackfillPending) {
+        try {
+          saTokenBackfillPending = saTokenBackfillIncomplete(await backfillNoSaToken());
+        } catch (err: any) {
+          console.error('[sa-token-backfill] failed:', err?.message);
+        }
+      }
+    } finally {
+      containmentSweepRunning = false;
+    }
+  };
+  void containmentSweep();
+  const baselineMs = parseInt(process.env.CV_BASELINE_RECONCILE_INTERVAL_MS || '1800000', 10);
+  if (baselineMs > 0) {
+    setInterval(() => { void containmentSweep(); }, baselineMs).unref();
+    console.log(`Tenant baseline reconcile sweep every ${Math.round(baselineMs / 1000)}s`);
   }
 
   // Periodic retention prune for the site-view tracking ledger (privacy + table
