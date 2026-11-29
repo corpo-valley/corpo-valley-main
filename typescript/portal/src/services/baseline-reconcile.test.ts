@@ -37,6 +37,8 @@ function cluster(initial: Record<string, any>, slugs: Array<string | { slug: str
     k8sEnabled: () => true,
     listProjects: async () => slugs.map((s) => (typeof s === 'string' ? { slug: s, status: 'ready' } : s)),
     desiredLabels: () => LABELS,
+    argoNamespace: () => 'cv-projects-argocd',
+    argoProject: () => 'projects',
     desiredObjects: async (slug) => desired(slug),
     get: async (path) => {
       calls.push(`GET ${path}`);
@@ -69,6 +71,8 @@ function cluster(initial: Record<string, any>, slugs: Array<string | { slug: str
 const NS = (slug: string, labels: Record<string, string> | null = LABELS): Record<string, any> =>
   ({ [`/api/v1/namespaces/${slug}`]: { metadata: { name: slug, labels: labels ? { ...labels } : undefined } } });
 const NP = (slug: string, name: string) => `/apis/networking.k8s.io/v1/namespaces/${slug}/networkpolicies/${name}`;
+const APP = (slug: string, dest = slug, project = 'projects'): Record<string, any> =>
+  ({ [`/apis/argoproj.io/v1alpha1/namespaces/cv-projects-argocd/applications/${slug}`]: { spec: { project, destination: { namespace: dest } } } });
 const full = (slug: string): Record<string, any> => ({
   ...NS(slug),
   [NP(slug, 'cv-tenant-egress-baseline')]: { spec: EGRESS },
@@ -109,7 +113,9 @@ test('a fully sealed namespace is a no-op, run after run', async () => {
 
 test('a bare namespace gets the complete baseline; a second sweep changes nothing', async () => {
   resetBaselineReconcileMemory();
-  const c = cluster(NS('bare', null), ['bare']);
+  // No tenant label (sealed before the label existed): adopted because the
+  // projects ArgoCD deploys this project into it.
+  const c = cluster({ ...NS('bare', null), ...APP('bare') }, ['bare']);
   const r = await reconcileNamespaceBaselines(c.deps);
   assert.deepEqual(r.created, [
     'bare/NetworkPolicy/cv-tenant-egress-baseline', 'bare/NetworkPolicy/cv-tenant-ingress-baseline',
@@ -139,10 +145,13 @@ test('NetworkPolicy drift is reported once and NOT rewritten', async () => {
   assert.equal(c.writes().filter((w) => w.includes('networkpolicies')).length, 0);
   assert.equal(c.logs.filter((l) => l.startsWith('warn')).length, 2);
 
-  // Still drifted next sweep: counted, but not logged again.
+  assert.equal(r.newlyDrifted, 2);
+  // Still drifted next sweep: counted, but not logged again and not "new",
+  // so the caller's summary line stays quiet.
   c.logs.length = 0;
   const r2 = await reconcileNamespaceBaselines(c.deps);
   assert.equal(r2.drifted.length, 2);
+  assert.equal(r2.newlyDrifted, 0);
   assert.deepEqual(c.logs, []);
 });
 
@@ -185,9 +194,10 @@ test('only the labels that need changing are patched', async () => {
 
 test('API unavailable: the sweep stops at the first failure and writes nothing', async () => {
   for (const err of [new Error('connect ECONNREFUSED'), new Error('k8s API request timed out after 15000 ms'),
-    new K8sApiError(503, { message: 'apiserver not ready' }), new K8sApiError(0, { message: 'k8s integration disabled' })]) {
+    new K8sApiError(503, { message: 'apiserver not ready' }), new K8sApiError(429, { message: 'too many requests' }),
+    new K8sApiError(0, { message: 'k8s integration disabled' })]) {
     resetBaselineReconcileMemory();
-    const c = cluster({ ...NS('a', null), ...NS('b', null) }, ['a', 'b']);
+    const c = cluster({ ...NS('a'), ...NS('b') }, ['a', 'b']);
     c.fail.set('GET /api/v1/namespaces/a', err);
     const r = await reconcileNamespaceBaselines(c.deps);
     assert.equal(r.aborted, true);
@@ -218,7 +228,7 @@ test('a 403 on one object is logged and the sweep carries on', async () => {
 
 test('projects without a namespace, being provisioned, or being deleted are left alone', async () => {
   resetBaselineReconcileMemory();
-  const init = { ...NS('gone-soon', null), ...NS('new', null) };
+  const init = { ...NS('gone-soon'), ...NS('new') };
   init['/api/v1/namespaces/gone-soon'].metadata.deletionTimestamp = '2026-11-29T00:00:00Z';
   const c = cluster(init, ['nons', 'gone-soon', { slug: 'new', status: 'provisioning' }]);
   const r = await reconcileNamespaceBaselines(c.deps);
@@ -236,5 +246,73 @@ test('no-op when the Kubernetes client is disabled (local dev)', async () => {
   c.deps.k8sEnabled = () => false;
   c.deps.listProjects = async () => { throw new Error('must not be called'); };
   const r = await reconcileNamespaceBaselines(c.deps);
-  assert.deepEqual(r, { namespaces: 0, created: [], labelled: [], drifted: [], errors: 0, aborted: false });
+  assert.deepEqual(r, { namespaces: 0, created: [], labelled: [], drifted: [], newlyDrifted: 0, unrecognised: [], errors: 0, aborted: false });
+});
+
+// ── which namespaces count as a project's ────────────────────────────────
+
+test('only ready projects are reconciled: a failed project\'s same-named namespace is not touched', async () => {
+  resetBaselineReconcileMemory();
+  // Labelled and all, but the project row is `failed`.
+  const c = cluster({ ...NS('halfway') }, [{ slug: 'halfway', status: 'failed' }]);
+  const r = await reconcileNamespaceBaselines(c.deps);
+  assert.deepEqual([r.namespaces, r.created, r.labelled, r.unrecognised], [0, [], [], []]);
+  assert.deepEqual(c.calls, []);
+});
+
+test('an unrelated namespace that merely shares a ready project\'s name is left completely alone', async () => {
+  resetBaselineReconcileMemory();
+  const cases: Array<[string, Record<string, any>]> = [
+    ['no label, no Application', { ...NS('billing', null) }],
+    ['label present but not "true"', { ...NS('billing', { 'corpo-valley.com/tenant': 'false' }) }],
+    ['Application deploys elsewhere', { ...NS('billing', null), ...APP('billing', 'somewhere-else') }],
+    ['Application in another AppProject', { ...NS('billing', null), ...APP('billing', 'billing', 'default') }],
+  ];
+  for (const [label, init] of cases) {
+    resetBaselineReconcileMemory();
+    const before = JSON.stringify(init);
+    const c = cluster(init, ['billing']);
+    const r = await reconcileNamespaceBaselines(c.deps);
+    assert.deepEqual([r.namespaces, r.created, r.labelled, r.unrecognised, r.errors], [0, [], [], ['billing'], 0], label);
+    assert.deepEqual(c.writes(), [], label);
+    assert.equal(JSON.stringify(Object.fromEntries(c.objects)), before, label);
+    assert.equal(c.logs.filter((l) => l.startsWith('warn') && l.includes('not treating it')).length, 1, label);
+    // Reported once, not on every sweep.
+    await reconcileNamespaceBaselines(c.deps);
+    assert.equal(c.logs.filter((l) => l.includes('not treating it')).length, 1, label);
+  }
+});
+
+test('a labelled namespace needs no ArgoCD lookup', async () => {
+  resetBaselineReconcileMemory();
+  const c = cluster(full('ok'), ['ok']);
+  await reconcileNamespaceBaselines(c.deps);
+  assert.ok(!c.calls.some((x) => x.includes('argoproj.io')));
+});
+
+test('a legacy unlabelled namespace with a matching Application is adopted and gains the tenant label', async () => {
+  resetBaselineReconcileMemory();
+  const init = { ...full('legacy'), ...APP('legacy') };
+  init['/api/v1/namespaces/legacy'].metadata.labels = { 'pod-security.kubernetes.io/enforce': 'baseline' };
+  delete init[NP('legacy', 'cv-tenant-ingress-baseline')];
+  const c = cluster(init, ['legacy']);
+  const r = await reconcileNamespaceBaselines(c.deps);
+  assert.equal(r.namespaces, 1);
+  assert.deepEqual(r.created, ['legacy/NetworkPolicy/cv-tenant-ingress-baseline']);
+  assert.equal(c.objects.get('/api/v1/namespaces/legacy').metadata.labels['corpo-valley.com/tenant'], 'true');
+  // Next sweep: recognised by the label, nothing left to do.
+  c.calls.length = 0;
+  const r2 = await reconcileNamespaceBaselines(c.deps);
+  assert.deepEqual([r2.created, r2.labelled], [[], []]);
+  assert.ok(!c.calls.some((x) => x.includes('argoproj.io')));
+});
+
+test('a failed ArgoCD lookup for an unlabelled namespace does nothing to it', async () => {
+  resetBaselineReconcileMemory();
+  const c = cluster({ ...NS('x', null), ...APP('x') }, ['x']);
+  c.fail.set('GET /apis/argoproj.io/v1alpha1/namespaces/cv-projects-argocd/applications/x',
+    new K8sApiError(403, { message: 'applications.argoproj.io "x" is forbidden' }));
+  const r = await reconcileNamespaceBaselines(c.deps);
+  assert.deepEqual([r.namespaces, r.errors, r.aborted], [0, 1, false]);
+  assert.deepEqual(c.writes(), []);
 });

@@ -5,8 +5,11 @@ import { buildPostgresManifest } from './postgres';
 import { buildGarageManifest } from './garage';
 import type { Capabilities } from './templates';
 import { POD_SPEC_NO_SA_TOKEN_LINE } from './pod-sa-token';
+import { POSTGRES_IMAGE, GARAGE_IMAGE } from './platform-config';
+import type { RepoTextFile } from './gitea';
 import {
-  backfillNoSaToken, saTokenBackfillIncomplete, SaTokenBackfillDeps, SA_TOKEN_BACKFILL_MESSAGE,
+  backfillNoSaToken, saTokenBackfillIncomplete, capabilityImageBlocker, SaTokenBackfillDeps,
+  SA_TOKEN_BACKFILL_MESSAGE,
 } from './sa-token-backfill';
 
 const ALL: Capabilities = { website: true, database: true, storage: true, mcp: true, shared: false };
@@ -30,14 +33,18 @@ function harness(repos: Record<string, Record<string, string>>, projects: Array<
   const logs: string[] = [];
   const failGet = new Set<string>();
   const inFlight = new Set<string>();
+  const unusable = new Map<string, string>();
   const deps: SaTokenBackfillDeps = {
     giteaEnabled: () => true,
     listProjects: async () => projects.map((p) => ({ status: 'ready', ...p })),
-    getFile: async ({ owner, repo, path }) => {
+    getFile: async ({ owner, repo, path }): Promise<RepoTextFile> => {
       if (failGet.has(`${owner}/${repo}`)) throw new Error('Gitea API 502: bad gateway');
+      const special = unusable.get(`${owner}/${repo}:${path}`);
+      if (special) return { kind: 'unusable', reason: special };
       const f = store.get(`${owner}/${repo}`)?.get(path);
-      return f ? { ...f } : null;
+      return f ? { kind: 'file', ...f } : { kind: 'absent' };
     },
+    capabilityImages: () => ({ postgres: POSTGRES_IMAGE, garage: GARAGE_IMAGE }),
     updateFiles: async ({ owner, repo, message, files }) => {
       const r = store.get(`${owner}/${repo}`)!;
       for (const f of files) {
@@ -54,7 +61,7 @@ function harness(repos: Record<string, Record<string, string>>, projects: Array<
     error: (m) => logs.push(`error ${m}`),
   };
   const read = (repo: string, path: string) => store.get(repo)!.get(path)!.content;
-  return { deps, commits, events, logs, failGet, inFlight, read, store };
+  return { deps, commits, events, logs, failGet, inFlight, unusable, read, store };
 }
 
 const shopFiles = () => ({
@@ -174,7 +181,7 @@ test('a stale sha (lost race with another writer) fails that project without a p
   h.deps.getFile = async (o) => {
     const f = await realGet(o);
     // Someone else commits garage.yaml right after we read it.
-    if (f && o.path === 'k8s/garage.yaml') h.store.get('alice/shop')!.get(o.path)!.sha = 'moved';
+    if (f.kind === 'file' && o.path === 'k8s/garage.yaml') h.store.get('alice/shop')!.get(o.path)!.sha = 'moved';
     return f;
   };
   const r = await backfillNoSaToken(h.deps, { spacingMs: 0 });
@@ -197,4 +204,84 @@ test('skips projects that are provisioning or have no repo; no-op when Gitea is 
   off.deps.giteaEnabled = () => false;
   off.deps.listProjects = async () => { throw new Error('must not be called'); };
   assert.equal((await backfillNoSaToken(off.deps)).updated, 0);
+});
+
+// ── capability image pin (admission would refuse the update) ─────────────
+
+test('a Postgres / Garage manifest on a non-current image is skipped; the Deployment still migrates', async () => {
+  const files = shopFiles();
+  const oldPg = files['k8s/postgres.yaml'].replace(`image: ${POSTGRES_IMAGE}`, 'image: postgres:15-alpine');
+  const oldGarage = files['k8s/garage.yaml'].replace(`image: ${GARAGE_IMAGE}`, 'image: ghcr.io/corpo-valley/corpo-valley-garage:v0.0.1');
+  assert.notEqual(oldPg, files['k8s/postgres.yaml']);
+  assert.notEqual(oldGarage, files['k8s/garage.yaml']);
+  files['k8s/postgres.yaml'] = oldPg;
+  files['k8s/garage.yaml'] = oldGarage;
+  const h = harness({ 'alice/shop': files }, [{ slug: 'shop', gitea_repo: 'alice/shop' }]);
+
+  const r = await backfillNoSaToken(h.deps, { spacingMs: 0 });
+  assert.deepEqual(r, { updated: 1, unchanged: 0, skippedFiles: 2, deferred: 0, errors: 0 });
+  // Not "pending forever": a skip does not keep the backfill alive.
+  assert.equal(saTokenBackfillIncomplete(r), false);
+  assert.deepEqual(h.commits[0].paths, ['k8s/deployment.yaml']);
+  assert.equal(h.read('alice/shop', 'k8s/postgres.yaml'), oldPg);
+  assert.equal(h.read('alice/shop', 'k8s/garage.yaml'), oldGarage);
+  const warns = h.logs.filter((l) => l.startsWith('warn'));
+  assert.equal(warns.length, 2);
+  assert.match(warns[0], /k8s\/postgres\.yaml unchanged \(image "postgres:15-alpine" is not the platform's current .*admission policy.*refresh the capability/);
+  assert.match(warns[1], /k8s\/garage\.yaml unchanged .*v0\.0\.1/);
+
+  // Run again: still skipped, still no commit to those files.
+  const r2 = await backfillNoSaToken(h.deps, { spacingMs: 0 });
+  assert.deepEqual(r2, { updated: 0, unchanged: 1, skippedFiles: 2, deferred: 0, errors: 0 });
+  assert.equal(h.commits.length, 1);
+});
+
+test('an already-migrated capability manifest on an old image is not reported at all', async () => {
+  const files = shopFiles();
+  files['k8s/postgres.yaml'] = buildPostgresManifest('shop').replace(`image: ${POSTGRES_IMAGE}`, 'image: postgres:15-alpine');
+  const h = harness({ 'alice/shop': files }, [{ slug: 'shop', gitea_repo: 'alice/shop' }]);
+  const r = await backfillNoSaToken(h.deps, { spacingMs: 0 });
+  assert.equal(r.skippedFiles, 0);
+  assert.deepEqual(h.commits[0].paths, ['k8s/deployment.yaml', 'k8s/garage.yaml']);
+});
+
+test('capabilityImageBlocker: every image line must be the current pin', () => {
+  assert.equal(capabilityImageBlocker(buildPostgresManifest('shop'), POSTGRES_IMAGE), null);
+  assert.match(capabilityImageBlocker(buildPostgresManifest('shop'), 'postgres:99')!, /not the platform's current "postgres:99"/);
+  assert.match(capabilityImageBlocker('kind: StatefulSet\n', POSTGRES_IMAGE)!, /no readable image/);
+  // A second container on another image also blocks.
+  assert.ok(capabilityImageBlocker(buildPostgresManifest('shop') + '          image: busybox\n', POSTGRES_IMAGE));
+});
+
+// ── things at the path that are not editable text ────────────────────────
+
+test('a directory, symlink, oversized or non-UTF-8 file is skipped with its reason and never written', async () => {
+  for (const reason of ['path is a directory', 'path is a symlink, not a file', 'file is larger than 262144 bytes',
+    'content is not valid UTF-8', 'no inline content']) {
+    const h = harness({ 'alice/shop': shopFiles() }, [{ slug: 'shop', gitea_repo: 'alice/shop' }]);
+    h.unusable.set('alice/shop:k8s/deployment.yaml', reason);
+    const r = await backfillNoSaToken(h.deps, { spacingMs: 0 });
+    assert.deepEqual(r, { updated: 1, unchanged: 0, skippedFiles: 1, deferred: 0, errors: 0 }, reason);
+    assert.equal(saTokenBackfillIncomplete(r), false, 'a skip must not keep the backfill running');
+    assert.deepEqual(h.commits[0].paths, ['k8s/postgres.yaml', 'k8s/garage.yaml']);
+    assert.ok(h.logs.some((l) => l.startsWith('warn shop: left k8s/deployment.yaml unchanged') && l.includes(reason)), h.logs.join('\n'));
+  }
+  // All three unusable: no commit, no error, not incomplete.
+  const h = harness({ 'alice/shop': shopFiles() }, [{ slug: 'shop', gitea_repo: 'alice/shop' }]);
+  for (const p of ['deployment', 'postgres', 'garage']) h.unusable.set(`alice/shop:k8s/${p}.yaml`, 'path is a directory');
+  const r = await backfillNoSaToken(h.deps, { spacingMs: 0 });
+  assert.deepEqual(r, { updated: 0, unchanged: 1, skippedFiles: 3, deferred: 0, errors: 0 });
+  assert.equal(h.commits.length, 0);
+});
+
+// ── build-in-flight check fails closed ───────────────────────────────────
+
+test('when the build check itself fails the project is deferred, not committed', async () => {
+  const h = harness({ 'alice/shop': shopFiles() }, [{ slug: 'shop', gitea_repo: 'alice/shop' }]);
+  h.deps.buildInFlight = async () => { throw new Error('The operation was aborted due to timeout'); };
+  const r = await backfillNoSaToken(h.deps, { spacingMs: 0 });
+  assert.deepEqual(r, { updated: 0, unchanged: 0, skippedFiles: 0, deferred: 1, errors: 0 });
+  assert.equal(saTokenBackfillIncomplete(r), true);
+  assert.equal(h.commits.length, 0);
+  assert.ok(h.logs.some((l) => l.includes('could not tell whether a build is running')));
 });

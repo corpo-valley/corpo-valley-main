@@ -26,13 +26,29 @@
 // It never deletes anything, never creates a namespace, and never touches an
 // object it did not find missing.
 //
+// Which namespaces it will act on. A namespace merely having the same name as a
+// project slug is NOT enough: a `failed` project may never have had one, and an
+// operator could later create an unrelated namespace with that name, which this
+// sweep would then lock down. So a project is reconciled only when
+//   1. its row is `ready`, and
+//   2. the live namespace is recognisably that project's: it carries the tenant
+//      label provisioning stamps (`corpo-valley.com/tenant: "true"`), OR — for a
+//      namespace that predates the label — the projects ArgoCD has an
+//      Application named after the slug, in the projects AppProject, deploying
+//      into that namespace.
+// Anything else is reported once and left alone.
+//
 // RBAC it needs (all already granted to the portal ServiceAccount by the chart):
 // namespaces get+patch; networkpolicies get+create; resourcequotas create;
-// limitranges create. No update/patch/delete on the baseline objects.
+// limitranges create; applications.argoproj.io get in the projects ArgoCD
+// namespace. No update/patch/delete on the baseline objects. The quota and the
+// limit range are POSTed blind (409 = present) rather than read first, because
+// the chart does not grant `get` on them.
 //
-// Failure behaviour: when the API server cannot be reached (network error,
-// timeout, 5xx) the sweep stops at once and reports `aborted`; the next sweep
-// tries again. A 403 or other per-object error is logged and the sweep moves on.
+// Failure behaviour: when the API server cannot be reached or is shedding load
+// (network error, timeout, 429, 5xx) the sweep stops at once and reports
+// `aborted`; the next sweep tries again. A 403 or other per-object error is
+// logged and the sweep moves on.
 
 import type { Project } from './projects';
 import { listAllProjects } from './projects';
@@ -47,6 +63,9 @@ export interface BaselineReconcileDeps {
   k8sEnabled(): boolean;
   listProjects(): Promise<Array<Pick<Project, 'slug' | 'status'>>>;
   desiredLabels(): Record<string, string>;
+  // Where the projects ArgoCD keeps its Applications, and their AppProject.
+  argoNamespace(): string;
+  argoProject(): string;
   desiredObjects(slug: string): Promise<TenantBaselineObject[]>;
   // GET an API path; null on 404.
   get(path: string): Promise<any | null>;
@@ -62,6 +81,8 @@ export const defaultBaselineReconcileDeps: BaselineReconcileDeps = {
   k8sEnabled,
   listProjects: listAllProjects,
   desiredLabels: () => TENANT_NS_LABELS,
+  argoNamespace: () => process.env.CV_PROJECTS_ARGOCD_NAMESPACE || 'cv-projects-argocd',
+  argoProject: () => process.env.CV_PROJECTS_APPPROJECT || 'projects',
   desiredObjects: tenantBaselineObjects,
   get: k8sGetOrNull,
   create: k8sCreateIfAbsent,
@@ -80,6 +101,10 @@ export interface BaselineReconcileResult {
   labelled: string[];
   // "<namespace>/<name>" for every NetworkPolicy that differs from the baseline.
   drifted: string[];
+  // How many of those were reported for the first time this sweep.
+  newlyDrifted: number;
+  // Namespaces named like a project but not recognisably the project's.
+  unrecognised: string[];
   // Per-object failures (403 and the like).
   errors: number;
   // The API server was unreachable and the sweep stopped early.
@@ -125,28 +150,34 @@ export function sameSpec(live: unknown, desired: unknown): boolean {
   return canonical(live) === canonical(desired);
 }
 
-// The API server is not answering (as opposed to answering "no").
+// The API server is not answering, or is asking us to back off (as opposed to
+// answering "no").
 function apiUnavailable(err: unknown): boolean {
   if (!(err instanceof K8sApiError)) return true; // socket error / timeout
-  return err.status === 0 || err.status >= 500;
+  return err.status === 0 || err.status === 429 || err.status >= 500;
 }
+
+export const TENANT_LABEL = 'corpo-valley.com/tenant';
 
 // Policies already reported as drifted, so a standing difference is logged
 // once per process rather than on every sweep. Cleared when the policy matches.
 const reportedDrift = new Set<string>();
-// Namespaces already reported missing.
+// Namespaces already reported missing / unrecognised.
 const reportedMissing = new Set<string>();
+const reportedUnrecognised = new Set<string>();
 
 export function resetBaselineReconcileMemory(): void {
   reportedDrift.clear();
   reportedMissing.clear();
+  reportedUnrecognised.clear();
 }
 
 export async function reconcileNamespaceBaselines(
   deps: BaselineReconcileDeps = defaultBaselineReconcileDeps,
 ): Promise<BaselineReconcileResult> {
   const result: BaselineReconcileResult = {
-    namespaces: 0, created: [], labelled: [], drifted: [], errors: 0, aborted: false,
+    namespaces: 0, created: [], labelled: [], drifted: [], newlyDrifted: 0, unrecognised: [],
+    errors: 0, aborted: false,
   };
   if (!deps.k8sEnabled()) return result;
   const projects = await deps.listProjects();
@@ -164,8 +195,9 @@ export async function reconcileNamespaceBaselines(
   };
 
   for (const project of projects) {
-    // provisionProject seals the namespace itself; do not race it.
-    if (project.status === 'provisioning') continue;
+    // Only fully provisioned projects. provisionProject seals the namespace
+    // itself (do not race it), and a `failed` project may own no namespace.
+    if (project.status !== 'ready') continue;
     const slug = project.slug;
     const nsPath = `/api/v1/namespaces/${encodeURIComponent(slug)}`;
 
@@ -187,6 +219,29 @@ export async function reconcileNamespaceBaselines(
     }
     reportedMissing.delete(slug);
     if (ns.metadata?.deletionTimestamp) continue; // being deleted
+
+    // Is this namespace the project's? (See the header.)
+    if (ns.metadata?.labels?.[TENANT_LABEL] !== 'true') {
+      let app: any;
+      try {
+        app = await deps.get(`/apis/argoproj.io/v1alpha1/namespaces/${encodeURIComponent(deps.argoNamespace())}/applications/${encodeURIComponent(slug)}`);
+      } catch (err) {
+        if (!failed(`${slug}: get ArgoCD Application`, err)) return result;
+        continue;
+      }
+      const adopted = !!app && app.spec?.destination?.namespace === slug && app.spec?.project === deps.argoProject();
+      if (!adopted) {
+        result.unrecognised.push(slug);
+        if (!reportedUnrecognised.has(slug)) {
+          reportedUnrecognised.add(slug);
+          deps.warn(`${slug}: a namespace with this project's name exists but has no ${TENANT_LABEL}=true label and no ` +
+            `projects ArgoCD Application deploys into it; not treating it as the project's namespace`);
+        }
+        continue;
+      }
+      deps.log(`${slug}: namespace predates the ${TENANT_LABEL} label; adopting it (its ArgoCD Application deploys into it)`);
+    }
+    reportedUnrecognised.delete(slug);
     result.namespaces++;
 
     const labelPatch = namespaceLabelPatch(ns.metadata?.labels, deps.desiredLabels());
@@ -220,6 +275,7 @@ export async function reconcileNamespaceBaselines(
               result.drifted.push(key);
               if (!reportedDrift.has(key)) {
                 reportedDrift.add(key);
+                result.newlyDrifted++;
                 deps.warn(`${key}: NetworkPolicy differs from the current baseline and was left as it is ` +
                   `(the reconcile only creates missing objects). Review it with kubectl if the difference is not intended.`);
               }

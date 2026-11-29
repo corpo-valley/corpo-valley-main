@@ -7,7 +7,10 @@ import { buildPostgresManifest } from './postgres';
 import { buildGarageManifest } from './garage';
 import { CV_REGISTRY } from './platform-config';
 import type { Capabilities } from './templates';
-import { ensureNoServiceAccountToken, POD_SPEC_NO_SA_TOKEN_LINE, SaTokenEdit } from './pod-sa-token';
+import {
+  ensureNoServiceAccountToken, automountValue, manifestImages, POD_SPEC_NO_SA_TOKEN_LINE, SaTokenEdit,
+  MAX_MANIFEST_BYTES, MAX_LINE_LENGTH,
+} from './pod-sa-token';
 
 const BASE = { owner: 'alice', repo: 'shop', slug: 'shop' };
 const WEB_ONLY: Capabilities = { website: true, database: false, storage: false, mcp: false, shared: false };
@@ -184,4 +187,110 @@ test('"spec:" / "template:" text in values, comments or other documents cannot m
   const out = updated(ensureNoServiceAccountToken(doc, DEPLOY));
   assert.equal(out.replace(LINE, ''), doc);
   assert.ok(out.includes(`        app: shop\n    spec:\n${LINE}      securityContext:\n`));
+});
+
+// ── hostile input ────────────────────────────────────────────────────────
+
+function ms(fn: () => void): number {
+  const t = process.hrtime.bigint();
+  fn();
+  return Number(process.hrtime.bigint() - t) / 1e6;
+}
+
+test('oversized files and over-long lines are refused before any parsing', () => {
+  const base = legacy(buildDeploymentYaml({ ...BASE, caps: WEB_ONLY }));
+  skipped(ensureNoServiceAccountToken(base + '#' + 'x'.repeat(MAX_MANIFEST_BYTES), DEPLOY), /larger than/);
+  skipped(ensureNoServiceAccountToken(base + '# ' + 'x'.repeat(MAX_LINE_LENGTH) + '\n', DEPLOY), /longer than/);
+  // Just inside both limits is still handled normally.
+  const padded = base + ('# ' + 'x'.repeat(MAX_LINE_LENGTH - 2) + '\n').repeat(100);
+  assert.equal(updated(ensureNoServiceAccountToken(padded, DEPLOY)).replace(LINE, ''), padded);
+});
+
+test('pathological lines cost linear time (no regex backtracking)', () => {
+  // The shapes that made the first version quadratic: a value followed by a
+  // very long run of blanks and then more text, with and without `#`.
+  const key = '      automountServiceAccountToken:';
+  const N = 1024 * 1024;
+  const shapes = [
+    `${key} a${' '.repeat(N)}b`,
+    `${key} a${' \t'.repeat(N / 2)}b`,
+    `${key} ${'a #'.repeat(N / 3)}`,
+    `${key}${' '.repeat(N)}`,
+    `${key} ${'#'.repeat(N)}`,
+    `${key} "${"'".repeat(N)}`,
+  ];
+  // 1. The value reader itself, with no size limit in the way.
+  for (const line of shapes) {
+    const t = ms(() => { automountValue(line); });
+    assert.ok(t < 300, `automountValue took ${t.toFixed(0)} ms on a ${line.length}-char line`);
+  }
+  assert.equal(automountValue(`${key} a${' '.repeat(1000)}b`), `a${' '.repeat(1000)}b`);
+  assert.equal(automountValue(`${key}   false   # x # y`), 'false');
+  assert.equal(automountValue(`${key} fal#se`), 'fal#se');
+  assert.equal(automountValue('      other: 1'), null);
+
+  // 2. The whole edit on a 1 MB hostile file (refused by the size limit) ...
+  const base = legacy(buildDeploymentYaml({ ...BASE, caps: WEB_ONLY }));
+  for (const line of shapes) {
+    const doc = base.replace('    spec:\n', `    spec:\n${line}\n`);
+    let edit: SaTokenEdit | undefined;
+    const t = ms(() => { edit = ensureNoServiceAccountToken(doc, DEPLOY); });
+    assert.equal(edit!.status, 'skipped');
+    assert.ok(t < 300, `ensureNoServiceAccountToken took ${t.toFixed(0)} ms`);
+  }
+  // 3. ... and on the worst file that fits inside both limits: every line as
+  // long as allowed, every line the pathological shape.
+  const worstLine = `${key} a${' '.repeat(MAX_LINE_LENGTH - key.length - 3)}b`;
+  const many = Math.floor((MAX_MANIFEST_BYTES - base.length) / (worstLine.length + 1)) - 1;
+  const worst = base.replace('    spec:\n', `    spec:\n${(worstLine + '\n').repeat(many)}`);
+  assert.ok(worst.length <= MAX_MANIFEST_BYTES && worst.length > MAX_MANIFEST_BYTES - 2 * MAX_LINE_LENGTH);
+  let edit: SaTokenEdit | undefined;
+  const t = ms(() => { edit = ensureNoServiceAccountToken(worst, DEPLOY); });
+  assert.equal(edit!.status, 'skipped');
+  assert.ok(t < 300, `worst in-limit file took ${t.toFixed(0)} ms`);
+  // manifestImages on the same inputs.
+  assert.ok(ms(() => { manifestImages(worst); manifestImages('image:' + ' #'.repeat(N)); }) < 300);
+});
+
+test('never inserts when it cannot be sure it saw the whole pod spec', () => {
+  const base = legacy(buildDeploymentYaml({ ...BASE, caps: WEB_ONLY }));
+  const cases: Array<[string, string, RegExp]> = [
+    // A quoted value continued at low indent hides the rest of the pod spec
+    // from an indentation scan; inserting would create a duplicate key.
+    ['quoted scalar continued at low indent, then the key set to true',
+      base.replace('      volumes:\n', '      schedulerName: "multi\n  line"\n      automountServiceAccountToken: true\n      volumes:\n'),
+      /continues on the next line/],
+    ['same, single-quoted', base.replace('      volumes:\n', "      schedulerName: 'multi\n  line'\n      automountServiceAccountToken: true\n      volumes:\n"), /continues on the next line/],
+    ['plain scalar continued at low indent, then the key',
+      base.replace('      volumes:\n', '      schedulerName: multi\n  line\n      automountServiceAccountToken: true\n      volumes:\n'),
+      /unexpected position|template:/],
+    ['merge key in the pod spec', base.replace('      containers:\n', '      <<: *podDefaults\n      containers:\n'), /merge key/],
+    ['field in another document of the file', base + '---\napiVersion: v1\nkind: ConfigMap\nmetadata:\n  name: x\ndata:\n  automountServiceAccountToken: "true"\n', /unexpected position/],
+    ['fake template inside a top-level block scalar; real one in flow style',
+      base.replace(/spec:\n  replicas[\s\S]*$/, 'notes: |\n  template:\n    metadata:\n      x: y\n    spec:\n      containers:\nspec: {template: {spec: {containers: []}}}\n'),
+      /not directly under the top-level "spec:"/],
+    ['two pod-template spec lines', base.replace('      volumes:\n', '    spec:\n      containers:\n      volumes:\n'), /more than one/],
+  ];
+  for (const [label, doc, re] of cases) {
+    const edit = ensureNoServiceAccountToken(doc, DEPLOY);
+    assert.equal(edit.status, 'skipped', `${label}: ${JSON.stringify(edit).slice(0, 160)}`);
+    assert.match((edit as { reason: string }).reason, re, label);
+  }
+  // Quotes that close on their own line (and an apostrophe inside double
+  // quotes, an escaped quote, a comment with an apostrophe) do not trip it.
+  const fine = base.replace('          env:\n',
+    `          env:\n            - name: A\n              value: "it's \\"fine\\""   # don't worry\n`);
+  assert.equal(updated(ensureNoServiceAccountToken(fine, DEPLOY)).replace(LINE, ''), fine);
+});
+
+test('document markers with trailing content still separate documents', () => {
+  const base = legacy(buildDeploymentYaml({ ...BASE, caps: WEB_ONLY }));
+  const doc = base + '--- # second\napiVersion: apps/v1\nkind: Deployment\nmetadata:\n  name: other\n';
+  skipped(ensureNoServiceAccountToken(doc, DEPLOY), /2 Deployment documents/);
+});
+
+test('manifestImages lists block-style image values', () => {
+  assert.deepEqual(manifestImages(buildPostgresManifest('shop')).length, 1);
+  assert.deepEqual(manifestImages('a:\n  image: "x/y:1"  # c\n    image:   z:2\n# image: no\n  - image: list-item\n'), ['x/y:1', 'z:2']);
+  assert.deepEqual(manifestImages(''), []);
 });

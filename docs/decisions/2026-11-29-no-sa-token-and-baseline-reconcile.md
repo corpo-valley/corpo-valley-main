@@ -54,8 +54,45 @@ existing project's `k8s/deployment.yaml`, `k8s/postgres.yaml` and
   restart in the same instant.
 - A project whose head-of-main build is still running is **deferred**: the pin
   endpoint only pins the head of main, so moving the head under a running build
-  would strand that build's image. Deferred and failed projects are retried on
-  the periodic sweep; once every project is done the backfill stops running.
+  would strand that build's image. If the portal cannot tell (Gitea error or
+  timeout) the project is deferred too. Deferred and failed projects are retried
+  on the backfill's own timer; once every project is done the backfill stops
+  running. Skipped files are not retried.
+- **A Postgres or Garage manifest on a non-current image is skipped.** The
+  chart's `cv-projects-postgres-bounds` / `cv-projects-garage-bounds` admission
+  policies require the StatefulSet image to equal the platform's current pin on
+  every update the projects ArgoCD makes, and a project keeps the image it was
+  enabled with until its owner refreshes the capability. Editing such a file's
+  pod template would make ArgoCD's update fail admission: the Application would
+  sit in a failed sync and the pod would keep its token while the backfill
+  reported success. The backfill therefore leaves `k8s/postgres.yaml` /
+  `k8s/garage.yaml` alone unless its `image:` is exactly the portal's
+  `CV_POSTGRES_IMAGE` / `CV_GARAGE_IMAGE`, logs why, and still migrates that
+  project's `k8s/deployment.yaml`. Refreshing the capability from the portal
+  rewrites the manifest from the current generator, field included.
+- **Only editable UTF-8 text is touched.** A directory, symlink or submodule at
+  one of the paths, a file over 256 KB, or content that would not survive a
+  decode and re-encode unchanged (for example a Latin-1 byte) is skipped.
+
+### The backfill reads tenant-controlled files inside the portal
+
+A project owner can push anything to `main`, the backfill runs at every portal
+start, and every project Ingress authenticates through the portal. A file that
+is expensive to process is therefore a way for one tenant to take every site
+down. The edit is written for that:
+
+- files over 256 KB and lines over 1000 characters are refused before parsing;
+- the code that reads the file uses anchored prefix checks, `indexOf` and
+  `trim`, with no backtracking-prone regular expression; a test feeds it 1 MB
+  pathological lines and fails if any takes more than 300 ms;
+- every Gitea request the backfill makes has a 20 s timeout, and the backfill
+  and the baseline reconcile run under separate guards, so a hung Gitea cannot
+  hold up the reconcile.
+
+It also refuses any file where it cannot be certain the indentation scan saw
+the whole pod spec: a quoted value that continues on the next line, a YAML
+merge key in the pod spec, a `template:` that is not directly under the
+top-level `spec:`, or the field's name appearing anywhere it did not expect.
 
 ### The baseline is reconciled
 
@@ -70,6 +107,39 @@ timer). For every project that has a namespace it:
 
 It never deletes, never creates a namespace, and never modifies an object that
 exists.
+
+### Which namespaces the reconcile acts on
+
+A namespace having the same name as a project slug is not enough. A `failed`
+project may never have had a namespace, and an operator could later create an
+unrelated one with that name, which the sweep would then label as a tenant and
+lock down. A project is reconciled only when
+
+1. its row is `ready`, and
+2. the live namespace is recognisably that project's: it carries
+   `corpo-valley.com/tenant: "true"` (stamped at provisioning), **or** the
+   projects ArgoCD has an Application named after the slug, in the projects
+   AppProject, whose destination is that namespace.
+
+The second branch exists for namespaces that predate the label; an adopted
+namespace gains the label, so the lookup happens once. All four production
+project namespaces already carried the label when this was written, so in
+practice the label decides. Anything else is logged once and left alone.
+
+### This release turns on default-deny ingress where it was missing
+
+The first start creates `cv-tenant-ingress-baseline` in every existing project
+namespace that lacks it (three of four in production at the time of writing).
+From that moment pods in those namespaces accept traffic only from:
+
+- the ingress controller's namespace (`CV_INGRESS_NAMESPACE`, default `ingress`),
+- the MCP gateway's namespace (`CV_MCP_GATEWAY_NAMESPACE`, default `cv-portal`),
+- pods in the same namespace,
+- the node CIDR (`CV_NODE_CIDR`), which is what lets kubelet probes through.
+
+If `CV_INGRESS_NAMESPACE` or `CV_NODE_CIDR` is wrong for the cluster, those
+projects lose their site or fail their probes as soon as the policy exists.
+Check both against a project that already has the policy before deploying.
 
 ### NetworkPolicy drift is reported, not corrected
 
@@ -96,12 +166,18 @@ spec still matches that hash (untouched by hand, but out of date).
 ## Consequences
 
 - **RBAC.** The reconcile uses `get` and `patch` on namespaces, `get` and
-  `create` on networkpolicies, and `create` on resourcequotas and limitranges.
-  The chart already grants all of these to the portal ServiceAccount
-  (`cv-projects-namespace-provisioner`, `cv-projects-reader`). Not correcting
+  `create` on networkpolicies, `create` on resourcequotas and limitranges, and
+  `get` on Applications in the projects ArgoCD namespace. The chart already
+  grants all of these to the portal ServiceAccount
+  (`cv-projects-namespace-provisioner`, `cv-projects-reader`,
+  `portal-projects-app-manager`). The quota and limit range are created blind
+  (a 409 means "present") because the chart grants no `get` on them. Not correcting
   drift is what keeps `update` / `patch` / `delete` on NetworkPolicies out of
   the portal's role.
 - A deleted baseline object comes back within one sweep interval, not at once.
+  `CV_BASELINE_RECONCILE_INTERVAL_MS=0` turns the timer off and leaves only the
+  run at startup; the backfill's retry of unfinished projects does not depend
+  on that timer.
 - The first start of this release restarts every existing project's pods once
   (single-replica Postgres and Garage included).
 - The Gitea copy of the project template is admin-owned after the first seed.
